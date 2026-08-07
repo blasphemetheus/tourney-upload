@@ -1,0 +1,7 @@
+# staging artifacts should never be committed
+*.zip
+/staging/
+
+# nix build output
+/result
+/result-*

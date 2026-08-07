@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# tourney-upload — zip a tournament's Slippi replays off a USB stick and upload
+# them to a shared Google Drive folder, in the naming format your scene expects.
+#
+#   <tag>_yeti_492.zip  ->  Drive:.../"Yeti Weekly #492"/
+#   <tag>_d20_47.zip    ->  Drive:.../"D20 Melee #47"/
+#
+# Everything scene-specific (your tag, the Drive folder, the rclone remote, and
+# the series + their numbering) lives in a config file, not in this script —
+# copy config.example.sh to ~/.config/tourney-upload/config.sh and edit it.
+#
+# Pipeline: detect+mount USB -> cluster .slp into sessions -> probe (Elixir) ->
+# resolve event number -> zip+stage -> rclone upload by folder ID -> verify.
+#
+# `zip` and `rclone` are used directly if on PATH, else pulled via `nix-shell -p`.
+# Elixir is required for the probe.
+#
+# Usage:
+#   tourney-upload --event <series> [--num N] [--session N] [--dry-run] [--device /dev/sdX1]
+#
+# Flags:
+#   --event NAME       (required) which configured series (see your config)
+#   --num N            override the computed event number
+#   --session N        pick session N from the printed table (default: latest)
+#   --dry-run          do everything except the rclone upload
+#   --device /dev/sdX1 skip auto-detect, use this partition
+#   --min-frames N     exclude games shorter than N frames from the zip (default 0 = keep all)
+#   --yes              skip the interactive confirmation (for scripted runs)
+#   -h, --help         this help
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROBE="$HERE/lib/slp_probe.exs"
+
+die() { echo "error: $*" >&2; exit 1; }
+info() { echo ">> $*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Run a command that needs $1 (a tool). If the tool is on PATH, run the rest
+# directly; otherwise re-run it inside `nix-shell -p <tool>`. $2 is a single
+# shell string (so callers control quoting).
+with_tool() {  # $1=tool  $2=shell-command-string
+  if have "$1"; then bash -c "$2"; else nix-shell -p "$1" --run "$2"; fi
+}
+
+# ---- load config ----
+# Declared here so their origin (the sourced config) is explicit; config overrides.
+tag="" drive_folder_id="" rclone_remote="" staging_dir="" gap_hours="" console_mac=""
+CONFIG="${TOURNEY_UPLOAD_CONFIG:-$HOME/.config/tourney-upload/config.sh}"
+[ -f "$CONFIG" ] || die "no config at $CONFIG — copy config.example.sh there and edit it"
+source "$HERE/lib/series.sh"
+# shellcheck source=/dev/null
+source "$CONFIG"
+for v in tag drive_folder_id rclone_remote staging_dir gap_hours; do
+  [ -n "${!v:-}" ] || die "config $CONFIG is missing required '$v'"
+done
+[ "${#SERIES_ORDER[@]}" -gt 0 ] || die "config $CONFIG defines no series (see define_series)"
+STAGING="$staging_dir"
+GAP_HOURS="$gap_hours"
+CONSOLE_MAC="${console_mac:-}"
+
+# ---- args ----
+EVENT="" NUM="" SESSION="" DRYRUN=0 DEVICE="" MINFRAMES=0 ASSUME_YES=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --event) EVENT="${2:-}"; shift 2 ;;
+    --num) NUM="${2:-}"; shift 2 ;;
+    --session) SESSION="${2:-}"; shift 2 ;;
+    --dry-run) DRYRUN=1; shift ;;
+    --device) DEVICE="${2:-}"; shift 2 ;;
+    --min-frames) MINFRAMES="${2:-}"; shift 2 ;;
+    --yes) ASSUME_YES=1; shift ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown arg: $1 (see --help)" ;;
+  esac
+done
+
+[ -n "$EVENT" ] || die "--event is required (configured series: $(list_series))"
+series_exists "$EVENT" || die "unknown --event '$EVENT' (configured series: $(list_series))"
+ZTOKEN="$(event_zip_token "$EVENT")"
+
+# ---- 1. locate + mount the USB stick with a Slippi/ folder ----
+# Returns the mount point of the chosen partition on stdout.
+find_slippi_mount() {
+  local part mp cand=()
+  if [ -n "$DEVICE" ]; then
+    cand=("$DEVICE")
+  else
+    # partitions don't report TRAN — find usb *disks*, then take their partitions.
+    local usbdisks
+    usbdisks=" $(lsblk -rno NAME,TRAN,TYPE | awk '$2=="usb" && $3=="disk"{print $1}' | tr '\n' ' ') "
+    while read -r name pkname type; do
+      [ "$type" = "part" ] || continue
+      case "$usbdisks" in *" $pkname "*) cand+=("/dev/$name") ;; esac
+    done < <(lsblk -rno NAME,PKNAME,TYPE)
+  fi
+
+  local hits=()
+  for part in "${cand[@]}"; do
+    mp="$(findmnt -rno TARGET "$part" 2>/dev/null | head -1)"
+    if [ -z "$mp" ]; then
+      # try to mount it (no sudo; udisks handles removable media)
+      mp="$(udisksctl mount -b "$part" 2>/dev/null | sed -n 's/.* at \(.*\)\.\?$/\1/p')"
+      mp="${mp%.}"
+      [ -z "$mp" ] && mp="$(findmnt -rno TARGET "$part" 2>/dev/null | head -1)"
+    fi
+    [ -n "$mp" ] || continue
+    if [ -d "$mp/Slippi" ]; then hits+=("$mp"); fi
+  done
+
+  if [ "${#hits[@]}" -eq 0 ]; then
+    die "no USB partition with a Slippi/ folder found (try --device /dev/sdX1)"
+  elif [ "${#hits[@]}" -gt 1 ]; then
+    # Pick the stick holding the newest replay (by filename timestamp) — that's
+    # the freshly-pulled tournament stick. Print the choice; --device overrides.
+    local best="" best_ts=0 h newest
+    for h in "${hits[@]}"; do
+      newest="$(ls -1 "$h"/Slippi/*.slp 2>/dev/null \
+        | sed -nE 's/.*_([0-9]{8})T([0-9]{6})\.slp/\1\2/p' | sort | tail -1)"
+      [ -n "$newest" ] || continue
+      # timestamps are YYYYMMDDHHMMSS integers — compare numerically
+      if [ "$best_ts" = 0 ] || [ "$newest" -gt "$best_ts" ]; then best_ts="$newest"; best="$h"; fi
+    done
+    [ -n "$best" ] || die "multiple Slippi/ sticks but none have parseable replays; use --device"
+    info "multiple Slippi/ sticks found; using newest ($best, latest game $best_ts). Override with --device."
+    echo "$best"
+    return 0
+  fi
+  echo "${hits[0]}"
+}
+
+MOUNT="$(find_slippi_mount)" || exit 1
+SLPDIR="$MOUNT/Slippi"
+info "using $SLPDIR"
+
+# ---- 2. cluster .slp files into sessions by filename timestamp ----
+# filename: Game_<MAC>_YYYYMMDDTHHMMSS.slp  (console clock, ~9.5h behind real)
+# Build a sorted list "epoch<TAB>path", split on gaps > GAP_HOURS.
+mapfile -t ROWS < <(
+  for f in "$SLPDIR"/*.slp; do
+    [ -e "$f" ] || continue
+    bn="$(basename "$f")"
+    # optional: restrict to one console's files (multi-console sticks)
+    [ -z "$CONSOLE_MAC" ] || [[ "$bn" == *"_${CONSOLE_MAC}_"* ]] || continue
+    ts="$(printf '%s' "$bn" | sed -nE 's/.*_([0-9]{8})T([0-9]{6})\.slp/\1 \2/p')"
+    [ -n "$ts" ] || continue
+    d="${ts% *}"; t="${ts#* }"
+    iso="${d:0:4}-${d:4:2}-${d:6:2} ${t:0:2}:${t:2:2}:${t:4:2}"
+    epoch="$(date -d "$iso" +%s 2>/dev/null)" || continue
+    printf '%s\t%s\n' "$epoch" "$f"
+  done | sort -n
+)
+[ "${#ROWS[@]}" -gt 0 ] || die "no parseable .slp files in $SLPDIR"
+
+# assign session ids
+declare -a S_START S_END S_COUNT S_FILES
+gap=$(( GAP_HOURS * 3600 ))
+sid=-1 prev=0
+for row in "${ROWS[@]}"; do
+  epoch="${row%%$'\t'*}"; path="${row#*$'\t'}"
+  if [ "$sid" -lt 0 ] || [ $(( epoch - prev )) -gt "$gap" ]; then
+    sid=$(( sid + 1 ))
+    S_START[$sid]="$epoch"; S_COUNT[$sid]=0; S_FILES[$sid]=""
+  fi
+  S_END[$sid]="$epoch"
+  S_COUNT[$sid]=$(( ${S_COUNT[$sid]} + 1 ))
+  S_FILES[$sid]+="$path"$'\n'
+  prev="$epoch"
+done
+NSESS=$(( sid + 1 ))
+
+echo "=== sessions on $MOUNT (console clock; ~9.5h behind real time) ===" >&2
+for i in $(seq 0 $sid); do
+  ds="$(date -d "@${S_START[$i]}" '+%Y-%m-%d')"
+  ts="$(date -d "@${S_START[$i]}" '+%H:%M')"
+  te="$(date -d "@${S_END[$i]}" '+%H:%M')"
+  mark=""; [ "$i" -eq "$sid" ] && mark="  <- latest"
+  printf '  [%d] %s  %s-%s  %3d games%s\n' "$i" "$ds" "$ts" "$te" "${S_COUNT[$i]}" "$mark" >&2
+done
+
+# ---- choose session ----
+CHOSEN="${SESSION:-$sid}"
+[ "$CHOSEN" -ge 0 ] 2>/dev/null && [ "$CHOSEN" -lt "$NSESS" ] || die "--session out of range (0..$sid)"
+SESSION_DATE="$(date -d "@${S_START[$CHOSEN]}" '+%Y-%m-%d')"
+mapfile -t FILES < <(printf '%s' "${S_FILES[$CHOSEN]}" | sed '/^$/d')
+info "chosen session [$CHOSEN] $SESSION_DATE, ${#FILES[@]} games"
+
+# ---- 3. probe (Elixir) for game-length sanity + optional min-frames filter ----
+PROBE_OUT="$(elixir "$PROBE" "${FILES[@]}" 2>/dev/null)"
+if [ -n "$PROBE_OUT" ]; then
+  bad="$(printf '%s\n' "$PROBE_OUT" | grep -c '"ok":false' || true)"
+  # sort lengths first so awk can read the median by position (portable, no asort)
+  stats="$(printf '%s\n' "$PROBE_OUT" | grep -oE '"lengthSec":[0-9.]+' | cut -d: -f2 | sort -n \
+    | awk '{a[NR]=$1;s+=$1} END{if(NR>0)printf("min=%.0fs median=%.0fs max=%.0fs  total=%.0fmin",a[1],a[int((NR+1)/2)],a[NR],s/60)}')"
+  info "probed ${#FILES[@]} games (unreadable=$bad)  $stats"
+fi
+
+# optional: drop short games
+if [ "$MINFRAMES" -gt 0 ] 2>/dev/null; then
+  keep=()
+  while IFS= read -r line; do
+    fn="$(printf '%s' "$line" | sed -nE 's/.*"file":"([^"]+)".*/\1/p')"
+    lf="$(printf '%s' "$line" | sed -nE 's/.*"lastFrame":([0-9-]+).*/\1/p')"
+    [ -n "$fn" ] || continue
+    if [ -z "$lf" ] || [ "$lf" -ge "$MINFRAMES" ] 2>/dev/null; then
+      for f in "${FILES[@]}"; do [ "$(basename "$f")" = "$fn" ] && keep+=("$f"); done
+    fi
+  done < <(printf '%s\n' "$PROBE_OUT")
+  info "min-frames $MINFRAMES: keeping ${#keep[@]}/${#FILES[@]} games"
+  FILES=("${keep[@]}")
+fi
+[ "${#FILES[@]}" -gt 0 ] || die "no games left to upload"
+
+# ---- 4. resolve event number ----
+if [ -z "$NUM" ]; then
+  NUM="$(compute_event_number "$EVENT" "$SESSION_DATE")" || die "cannot compute number"
+  info "computed $EVENT number from $SESSION_DATE: #$NUM (cadence-based guess)"
+fi
+SUBFOLDER="$(event_subfolder "$EVENT" "$NUM")"
+ZIPNAME="${tag}_${ZTOKEN}_${NUM}.zip"
+STAGEDIR="$STAGING/${ZTOKEN}_${NUM}"
+ZIPPATH="$STAGING/$ZIPNAME"
+
+echo >&2
+echo "  event:      $EVENT #$NUM" >&2
+echo "  session:    $SESSION_DATE, ${#FILES[@]} games" >&2
+echo "  zip:        $ZIPPATH" >&2
+echo "  drive dest: [$drive_folder_id]/$SUBFOLDER" >&2
+[ "$DRYRUN" -eq 1 ] && echo "  MODE:       DRY RUN (no upload)" >&2
+echo >&2
+
+if [ "$ASSUME_YES" -ne 1 ]; then
+  read -r -p "proceed? [y/N] " ans </dev/tty || ans=""
+  case "$ans" in y|Y|yes) ;; *) die "aborted by user" ;; esac
+fi
+
+# ---- 5. zip + stage (copy from USB, never move) ----
+mkdir -p "$STAGEDIR"
+info "copying ${#FILES[@]} .slp to $STAGEDIR"
+cp -n "${FILES[@]}" "$STAGEDIR"/
+info "zipping -> $ZIPPATH"
+rm -f "$ZIPPATH"
+with_tool zip "zip -j -q '$ZIPPATH' $(printf "'%s' " "${FILES[@]}")" \
+  || die "zip failed"
+ZBYTES="$(stat -c%s "$ZIPPATH")"
+info "zip ready: $ZIPPATH ($ZBYTES bytes)"
+
+# ---- 6. upload via rclone, targeting the shared folder by ID ----
+if [ "$DRYRUN" -eq 1 ]; then
+  info "dry run: skipping upload. Staged zip at $ZIPPATH"
+  exit 0
+fi
+
+RCLONE_OPTS="--drive-root-folder-id=$drive_folder_id"
+REMOTE="$rclone_remote"
+info "rclone: ensuring subfolder \"$SUBFOLDER\" and uploading"
+with_tool rclone "
+  rclone mkdir $REMOTE:'$SUBFOLDER' $RCLONE_OPTS &&
+  rclone copy '$ZIPPATH' $REMOTE:'$SUBFOLDER' $RCLONE_OPTS --checksum -P
+" || die "rclone upload failed (is the '$REMOTE' remote configured? see README)"
+
+# ---- 7. verify remote size ----
+REMOTE_BYTES="$(with_tool rclone "rclone size $REMOTE:'$SUBFOLDER' $RCLONE_OPTS --json" 2>/dev/null | sed -nE 's/.*"bytes":([0-9]+).*/\1/p')"
+echo >&2
+if [ -n "$REMOTE_BYTES" ]; then
+  info "remote folder \"$SUBFOLDER\" total bytes: $REMOTE_BYTES (local zip: $ZBYTES)"
+fi
+info "DONE: $EVENT #$NUM -> $SUBFOLDER/$ZIPNAME"
