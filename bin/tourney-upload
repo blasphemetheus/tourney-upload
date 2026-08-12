@@ -17,15 +17,18 @@
 #
 # Usage:
 #   tourney-upload --event <series> [--num N] [--session N] [--dry-run] [--device /dev/sdX1]
+#   tourney-upload --extract N [--dest DIR] [--device /dev/sdX1]
 #
 # Flags:
-#   --event NAME       (required) which configured series (see your config)
+#   --event NAME       which configured series (required unless --extract)
 #   --num N            override the computed event number
 #   --session N        pick session N from the printed table (default: latest)
 #   --dry-run          do everything except the rclone upload
 #   --device /dev/sdX1 skip auto-detect, use this partition
 #   --min-frames N     exclude games shorter than N frames from the zip (default 0 = keep all)
 #   --yes              skip the interactive confirmation (for scripted runs)
+#   --extract N        copy the last N sessions into per-session folders (for rwing), no upload
+#   --dest DIR         where --extract writes (default ~/Documents/rwing_sessions)
 #   -h, --help         this help
 
 set -uo pipefail
@@ -61,13 +64,15 @@ GAP_HOURS="$gap_hours"
 CONSOLE_MAC="${console_mac:-}"
 
 # ---- args ----
-EVENT="" NUM="" SESSION="" DRYRUN=0 DEVICE="" MINFRAMES=0 ASSUME_YES=0
+EVENT="" NUM="" SESSION="" DRYRUN=0 DEVICE="" MINFRAMES=0 ASSUME_YES=0 EXTRACT="" DEST=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --event) EVENT="${2:-}"; shift 2 ;;
     --num) NUM="${2:-}"; shift 2 ;;
     --session) SESSION="${2:-}"; shift 2 ;;
+    --extract) EXTRACT="${2:-}"; shift 2 ;;
+    --dest) DEST="${2:-}"; shift 2 ;;
     --dry-run) DRYRUN=1; shift ;;
     --device) DEVICE="${2:-}"; shift 2 ;;
     --min-frames) MINFRAMES="${2:-}"; shift 2 ;;
@@ -77,9 +82,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$EVENT" ] || die "--event is required (configured series: $(list_series))"
-series_exists "$EVENT" || die "unknown --event '$EVENT' (configured series: $(list_series))"
-ZTOKEN="$(event_zip_token "$EVENT")"
+if [ -z "$EXTRACT" ]; then
+  [ -n "$EVENT" ] || die "--event is required (configured series: $(list_series))"
+  series_exists "$EVENT" || die "unknown --event '$EVENT' (configured series: $(list_series))"
+  ZTOKEN="$(event_zip_token "$EVENT")"
+fi
 
 # ---- 1. locate + mount the USB stick with a Slippi/ folder ----
 # Returns the mount point of the chosen partition on stdout.
@@ -179,6 +186,25 @@ for i in $(seq 0 $sid); do
   mark=""; [ "$i" -eq "$sid" ] && mark="  <- latest"
   printf '  [%d] %s  %s-%s  %3d games%s\n' "$i" "$ds" "$ts" "$te" "${S_COUNT[$i]}" "$mark" >&2
 done
+
+# ---- extract mode: copy last N sessions into per-session folders, then exit ----
+if [ -n "$EXTRACT" ]; then
+  [[ "$EXTRACT" =~ ^[0-9]+$ ]] && [ "$EXTRACT" -ge 1 ] || die "--extract needs a positive integer"
+  dest="${DEST:-$HOME/Documents/rwing_sessions}"
+  start=$(( sid - EXTRACT + 1 )); [ "$start" -lt 0 ] && start=0
+  info "extracting sessions [$start..$sid] -> $dest"
+  for i in $(seq "$start" "$sid"); do
+    ds="$(date -d "@${S_START[$i]}" '+%Y-%m-%d')"
+    sub="$dest/${ds}_${S_COUNT[$i]}games"
+    [ -d "$sub" ] && sub="${sub%games}s${i}games"   # rare same-date split -> disambiguate
+    mkdir -p "$sub"
+    mapfile -t sf < <(printf '%s' "${S_FILES[$i]}" | sed '/^$/d')
+    cp -f "${sf[@]}" "$sub"/
+    info "  [$i] $ds: ${#sf[@]} games -> $sub"
+  done
+  info "done — open a session folder in rwing"
+  exit 0
+fi
 
 # ---- choose session ----
 CHOSEN="${SESSION:-$sid}"

@@ -78,6 +78,11 @@ tourney-upload --event d20 --num 47         # override the event number
 tourney-upload --event yeti --session 2     # pick a different session from the printed table
 tourney-upload --event yeti --device /dev/sda1   # skip stick auto-detect
 tourney-upload --event yeti --min-frames 1800    # drop games shorter than N frames (~30s)
+
+# review sessions in a replay viewer (rwing etc.) — copy the last N sessions into
+# per-session folders, no zip/upload; --event not needed:
+tourney-upload --extract 3                       # -> ~/Documents/rwing_sessions/<date>_<n>games/
+tourney-upload --extract 1 --dest ~/review       # last session, custom destination
 ```
 
 It prints a session table, a game-length summary (from the Elixir probe), and
